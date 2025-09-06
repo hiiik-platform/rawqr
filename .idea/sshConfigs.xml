@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="SshConfigs">
+    <configs>
+      <sshConfig host="srv-customer-web0.pulseone.cloud" id="d56bdd5f-309b-4f3c-9f0b-5d4c3162ff7a" keyPath="C:\Users\cp\OneDrive\SSH Keys\oraclecloud_3_key3_server3-arm\oraclecloud_key3.ppk" port="49150" nameFormat="DESCRIPTIVE" username="root" useOpenSSHConfig="true" />
+    </configs>
+  </component>
+</project>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="WebServers">
+    <option name="servers">
+      <webServer id="ce07f76d-01f8-4cf3-a025-d07cde868984" name="srv-customer-web0.pulseone.cloud" url="https://qr.hiiik.com">
+        <fileTransfer rootFolder="/home/dockerweb/qr_hiiik_com/webroot" accessType="SFTP" host="srv-customer-web0.pulseone.cloud" port="49150" sshConfigId="d56bdd5f-309b-4f3c-9f0b-5d4c3162ff7a" sshConfig="root@srv-customer-web0.pulseone.cloud:49150 key" keyPair="true">
+          <advancedOptions>
+            <advancedOptions dataProtectionLevel="Private" keepAliveTimeout="0" passiveMode="true" shareSSLContext="true" />
+          </advancedOptions>
+        </fileTransfer>
+      </webServer>
+    </option>
+  </component>
+</project>
