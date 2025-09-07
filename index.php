@@ -111,7 +111,7 @@ $jsV  = asset_version('assets/js/app.js');
 <script src="https://code.jquery.com/jquery-3.7.1.min.js" crossorigin="anonymous"></script>
 <!-- Bootstrap JS -->
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" crossorigin="anonymous"></script>
-<!-- jsQR for QR-code fallback when BarcodeDetector is unavailable -->
+<!-- jsQR for QR-code scanning (QR-only) -->
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 
 <script src="assets/js/app.js?v=<?= htmlspecialchars($jsV, ENT_QUOTES) ?>"></script>

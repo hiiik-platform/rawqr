@@ -1,16 +1,10 @@
-/* rawqr - Offline multi-format code scanner
- * Uses Bootstrap, jQuery, native BarcodeDetector API with jsQR fallback (no ZXing)
+/* rawqr - Offline QR code scanner
+ * Uses Bootstrap, jQuery, and jsQR (no ZXing)
  * All processing is local; persists history in localStorage
  */
 (function(){
   const STORAGE_KEY = 'rawqr.history.v2';
 
-  // BarcodeDetector format values (lowercase), as per spec/implementations
-  const BD_FORMATS = [
-    'qr_code','aztec','data_matrix','pdf417',
-    'code_128','code_39','code_93','codabar','itf',
-    'ean_13','ean_8','upc_a','upc_e'
-  ];
 
   // Simple prefixed logger
   const LOG_PREFIX = '[rawqr]';
@@ -47,7 +41,6 @@
   let running = false;
   let stream = null; // current MediaStream
   let rafId = null;
-  let detector = null; // BarcodeDetector instance or null
   let torchOn = false;
   let orientation = 'landscape';
   let orientationLocked = false; // set to true after user clicks an orientation button
@@ -127,9 +120,6 @@
     }
   }
 
-  function getSelectedFormats(){
-    return ['qr_code'];
-  }
 
   async function start(){
     // Basic support checks before changing state
@@ -160,7 +150,7 @@
       // Prefer selected device; otherwise ask for any camera (ideally back)
       const videoConstraints = currentDeviceId
         ? { deviceId: { exact: currentDeviceId }, focusMode: 'continuous' }
-        : { facingMode: { ideal: 'environment' }, focusMode: 'continuous', width: { ideal: 1280 } };
+        : { facingMode: { ideal: 'environment' }, focusMode: 'continuous' };
       log.info('starting getUserMedia with constraints', videoConstraints);
       stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
       els.video.srcObject = stream;
@@ -212,20 +202,8 @@
       return;
     }
 
-    // Prepare detector if available
-    const wantFormats = getSelectedFormats();
-    let supported = [];
-    if (window.BarcodeDetector && typeof window.BarcodeDetector.getSupportedFormats === 'function'){
-      try { supported = await window.BarcodeDetector.getSupportedFormats(); } catch {}
-    }
-    detector = (window.BarcodeDetector) ? new window.BarcodeDetector({ formats: wantFormats }) : null;
-    log.info('detector setup', { hasBarcodeDetector: !!window.BarcodeDetector, selectedFormats: wantFormats, supportedFormats: supported });
-
-    if (!detector) {
-      setStatus('BarcodeDetector not supported. Falling back to QR-only (jsQR).');
-    } else {
-      setStatus('Scanning... Point your camera at a QR code.');
-    }
+    // Using jsQR-only scanning
+    setStatus('Scanning... Point your camera at a QR code.');
 
     // Kick off loop
     loop();
@@ -235,7 +213,6 @@
     log.info('stop called');
     try {
       if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
-      detector = null;
       if (stream) {
         stream.getTracks().forEach(t=>t.stop());
         stream = null;
@@ -450,19 +427,8 @@
     const h = els.video.videoHeight|0;
     if (!w || !h) return; // wait until ready
 
-    if (detector){
-      // Use native detector directly on the <video>
-      detector.detect(els.video).then(results => {
-        if (results && results.length){
-          // Choose the first result
-          const r = results[0];
-          const text = r.rawValue || r.raw_text || '';
-          const points = r.cornerPoints || r.corners || [];
-          handleDetection(text, r.format || 'unknown', points);
-        }
-      }).catch(()=>{/* ignore frame without code */});
-    } else if (window.jsQR){
-      // jsQR fallback (QR only)
+    if (window.jsQR){
+      // jsQR (QR only)
       const canvas = jsqrCanvas;
       const ctx = canvas.getContext('2d');
       canvas.width = w; canvas.height = h;
@@ -705,18 +671,9 @@
         isSecureContext: !!window.isSecureContext,
         mediaDevices: !!navigator.mediaDevices,
         getUserMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
-        enumerateDevices: !!(navigator.mediaDevices && navigator.mediaDevices.enumerateDevices),
-        BarcodeDetector: !!window.BarcodeDetector
+        enumerateDevices: !!(navigator.mediaDevices && navigator.mediaDevices.enumerateDevices)
       };
-      if (window.BarcodeDetector && typeof window.BarcodeDetector.getSupportedFormats === 'function'){
-        window.BarcodeDetector.getSupportedFormats().then(list=>{
-          log.info('features', { ...support, barcodeFormats: list });
-        }).catch(()=>{
-          log.info('features', support);
-        });
-      } else {
-        log.info('features', support);
-      }
+      log.info('features', support);
       bindUI();
       setStatus('Idle. Select camera, then press Start.');
     } catch (e) { log.error('init error', e); }

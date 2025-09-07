@@ -6,7 +6,7 @@ Project home and issue tracker: https://github.com/pulseone-cp/RawQR
 
 ## Features
 - Camera selection and flip between available cameras
-- QR-only scanning using native BarcodeDetector (when available) with jsQR fallback
+- QR-only scanning using jsQR (client-side only)
 - Torch/flashlight toggle on supported devices
 - Visual overlay and scan flash effect when a code is detected
 - Local history (stored in your browser) with thumbnail, timestamp, and data
@@ -29,8 +29,7 @@ Notes:
 
 ## Tech stack
 - Bootstrap 5 and jQuery for UI
-- Native `BarcodeDetector` API for QR (when available)
-- [jsQR](https://github.com/cozmo/jsQR) fallback for QR detection
+- [jsQR](https://github.com/cozmo/jsQR) for QR detection (only dependency)
 
 ## Development
 - Main entry: `index.php` (adds cache-busting for local assets)
