@@ -7,7 +7,13 @@ body{background-color:#f8f9fa}
 #overlay{pointer-events:none}
 .thumb{width:96px;height:96px;object-fit:cover}
 pre.code{white-space:pre-wrap;word-break:break-word;background:#f6f8fa;border:1px solid #e1e4e8;border-radius:.375rem;padding:.5rem;margin:0}
-.badge-format{text-transform:uppercase}
+.badge-format{max-width:12rem;overflow:hidden;text-overflow:ellipsis;text-transform:uppercase}
+
+@media (max-width:575.98px){
+  .history-entry{flex-wrap:wrap}
+  .history-entry .thumb{width:72px;height:72px}
+  .history-actions{width:100%;margin-left:0!important;margin-top:.5rem;flex-direction:row!important;flex-wrap:wrap}
+}
 
 .scan-flash{pointer-events:none;background:rgba(255,255,255,0.9);opacity:0;border-radius:.375rem}
 .scan-flash.play{animation:scan-flash-anim .35s ease-out forwards}

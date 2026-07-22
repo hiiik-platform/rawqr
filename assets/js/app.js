@@ -1,9 +1,10 @@
-/* rawqr - Offline QR code scanner
- * Uses Bootstrap, jQuery, and jsQR (no ZXing)
+/* rawqr - Local QR code scanner
+ * Uses Bootstrap and jsQR (no ZXing)
  * All processing is local; persists history in localStorage
  */
 (function(){
   const STORAGE_KEY = 'rawqr.history.v2';
+  const SCAN_INTERVAL_MS = 100;
 
 
   // Simple prefixed logger
@@ -27,7 +28,6 @@
     historyList: document.getElementById('historyList'),
     noHistory: document.getElementById('noHistory'),
     exportBtn: document.getElementById('exportBtn'),
-    importFile: document.getElementById('importFile'),
     clearAllBtn: document.getElementById('clearAllBtn'),
     flash: document.getElementById('flash'),
     videoWrapper: document.getElementById('videoWrapper'),
@@ -37,10 +37,13 @@
 
   let currentDeviceId = null;
   let devices = [];
+  let cameraListPromise = null;
   let lastSaved = { text: null, format: null, ts: 0 };
   let running = false;
   let stream = null; // current MediaStream
   let rafId = null;
+  let lastFrameProcessedAt = 0;
+  let cameraOperationId = 0;
   let torchOn = false;
   let orientation = 'landscape';
   let orientationLocked = false; // set to true after user clicks an orientation button
@@ -78,37 +81,35 @@
     clearOverlay();
   }
 
-  function populateFormats(){
-    // QR-only mode: no formats selector
-  }
-
-  function niceFormat(name){
-    return String(name).replace(/_/g,' ').toLowerCase().replace(/\b\w/g, c=>c.toUpperCase());
-  }
-
-  async function listCameras(){
+  async function refreshCameraList(){
     try {
       if (!navigator.mediaDevices?.enumerateDevices) throw new Error('Camera enumeration not supported');
       const all = await navigator.mediaDevices.enumerateDevices();
+      const previousDeviceId = currentDeviceId;
       devices = all.filter(d => d.kind === 'videoinput').map(d => ({ deviceId: d.deviceId, label: d.label }));
       log.info('cameras found:', devices.length, devices);
-      const select = $(els.cameraSelect);
-      select.empty();
+      const select = els.cameraSelect;
+      select.replaceChildren();
       devices.forEach((d, idx) => {
         const label = d.label || `Camera ${idx+1}`;
-        select.append(new Option(label, d.deviceId));
+        select.appendChild(new Option(label, d.deviceId));
       });
       if (!devices.length) {
         setStatus('No video input devices found.');
       }
       // Try to choose back camera by default
-      const back = devices.find(d => /back|rear/i.test(d.label));
-      currentDeviceId = (back || devices[0])?.deviceId || null;
-      if (currentDeviceId) select.val(currentDeviceId);
+      const previous = devices.find(d => d.deviceId === previousDeviceId);
+      const back = devices.find(d => /back|rear|environment/i.test(d.label));
+      currentDeviceId = (previous || back || devices[0])?.deviceId || null;
+      if (currentDeviceId) select.value = currentDeviceId;
       // enable/disable controls based on availability
       els.startBtn.disabled = false; // keep Start enabled to allow permission prompt even if none listed yet
       els.flipBtn.disabled = devices.length < 2;
-      torchOn = false; setTorchUI(); els.torchBtn.disabled = true;
+      if (!running) {
+        torchOn = false;
+        els.torchBtn.disabled = true;
+        setTorchUI();
+      }
       // If labels are missing (common before permission), hint the user
       const hasLabels = devices.some(d => d.label);
       if (!hasLabels && devices.length) {
@@ -117,6 +118,41 @@
     } catch (e) {
       log.error('enumerate devices failed', e);
       setStatus('Could not enumerate cameras. Grant camera permission and reload.');
+    }
+  }
+
+  function stopTracks(mediaStream){
+    try {
+      mediaStream?.getTracks?.().forEach(track => track.stop());
+    } catch (e) {
+      log.error('failed to stop media stream', e);
+    }
+  }
+
+  function listCameras(){
+    if (cameraListPromise) return cameraListPromise;
+    cameraListPromise = refreshCameraList().finally(() => { cameraListPromise = null; });
+    return cameraListPromise;
+  }
+
+  async function acquireCameraStream(operationId){
+    const fallbackConstraints = { facingMode: { ideal: 'environment' }, focusMode: 'continuous' };
+    const videoConstraints = currentDeviceId
+      ? { deviceId: { exact: currentDeviceId }, focusMode: 'continuous' }
+      : fallbackConstraints;
+
+    log.info('starting getUserMedia with constraints', videoConstraints);
+    try {
+      return await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+    } catch (e) {
+      const selectedCameraUnavailable = currentDeviceId &&
+        (e?.name === 'NotFoundError' || e?.name === 'OverconstrainedError');
+      if (!selectedCameraUnavailable) throw e;
+      if (!running || operationId !== cameraOperationId) throw e;
+
+      log.warn('selected camera is unavailable; retrying with default camera', e);
+      currentDeviceId = null;
+      return navigator.mediaDevices.getUserMedia({ video: fallbackConstraints, audio: false });
     }
   }
 
@@ -136,25 +172,38 @@
       els.stopBtn.disabled = true;
       return;
     }
+    if (typeof window.jsQR !== 'function') {
+      setStatus('The QR scanning library could not be loaded. Check your connection and reload.');
+      return;
+    }
 
     if (!currentDeviceId){ await listCameras(); }
     if (running) { log.info('already running - ignoring start'); return; }
 
     running = true;
+    const operationId = ++cameraOperationId;
+    lastFrameProcessedAt = 0;
     els.startBtn.disabled = true;
     els.stopBtn.disabled = false;
 
     // Start camera
     setStatus('Starting camera...');
     try {
-      // Prefer selected device; otherwise ask for any camera (ideally back)
-      const videoConstraints = currentDeviceId
-        ? { deviceId: { exact: currentDeviceId }, focusMode: 'continuous' }
-        : { facingMode: { ideal: 'environment' }, focusMode: 'continuous' };
-      log.info('starting getUserMedia with constraints', videoConstraints);
-      stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
-      els.video.srcObject = stream;
+      const acquiredStream = await acquireCameraStream(operationId);
+      if (!running || operationId !== cameraOperationId) {
+        stopTracks(acquiredStream);
+        return;
+      }
+
+      stream = acquiredStream;
+      els.video.srcObject = acquiredStream;
       await els.video.play();
+      if (!running || operationId !== cameraOperationId) {
+        stopTracks(acquiredStream);
+        if (stream === acquiredStream) stream = null;
+        els.video.srcObject = null;
+        return;
+      }
       try {
         log.info('video started', { videoWidth: els.video.videoWidth, videoHeight: els.video.videoHeight });
       } catch {}
@@ -166,11 +215,12 @@
         const settings = activeTrack?.getSettings?.() || {};
         const all = await navigator.mediaDevices.enumerateDevices();
         devices = all.filter(d => d.kind === 'videoinput').map(d => ({ deviceId: d.deviceId, label: d.label }));
-        const select = $(els.cameraSelect);
-        select.empty();
+        els.flipBtn.disabled = devices.length < 2;
+        const select = els.cameraSelect;
+        select.replaceChildren();
         devices.forEach((d, idx) => {
           const label = d.label || `Camera ${idx+1}`;
-          select.append(new Option(label, d.deviceId));
+          select.appendChild(new Option(label, d.deviceId));
         });
         // Prefer the actual device in use
         if (settings.deviceId) {
@@ -178,13 +228,21 @@
         } else if (!currentDeviceId && devices[0]) {
           currentDeviceId = devices[0].deviceId;
         }
-        if (currentDeviceId) select.val(currentDeviceId);
+        if (currentDeviceId) select.value = currentDeviceId;
       } catch (e2) {
         console.warn('Post-permission enumerateDevices failed', e2);
       }
 
+      const activeTrack = acquiredStream.getVideoTracks?.()[0];
+      activeTrack?.addEventListener?.('ended', () => {
+        if (!running || operationId !== cameraOperationId) return;
+        stop();
+        setStatus('The active camera was disconnected.');
+        listCameras();
+      }, { once: true });
       updateTorchAvailability();
     } catch (e) {
+      if (operationId !== cameraOperationId) return;
       console.error(e);
       let msg = 'Failed to start camera.';
       if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) {
@@ -196,9 +254,12 @@
       }
       setStatus(msg);
       running = false;
+      lastFrameProcessedAt = 0;
       els.startBtn.disabled = false;
       els.stopBtn.disabled = true;
-      try { if (stream) { stream.getTracks().forEach(t=>t.stop()); stream = null; } } catch {}
+      stopTracks(stream);
+      stream = null;
+      els.video.srcObject = null;
       return;
     }
 
@@ -211,12 +272,13 @@
 
   function stop(){
     log.info('stop called');
+    cameraOperationId++;
     try {
       if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
-      if (stream) {
-        stream.getTracks().forEach(t=>t.stop());
-        stream = null;
-      }
+      stopTracks(stream);
+      stream = null;
+      els.video.pause();
+      els.video.srcObject = null;
     } catch (e) {
       log.error('stop error', e);
     } finally {
@@ -246,7 +308,7 @@
   function updateTorchAvailability(){
     const track = stream?.getVideoTracks?.()[0];
     const caps = track?.getCapabilities?.();
-    const supportsTorch = !!(caps && 'torch' in caps);
+    const supportsTorch = caps?.torch === true;
     els.torchBtn.disabled = !supportsTorch;
     if (supportsTorch) {
       const settings = track.getSettings?.() || {};
@@ -265,7 +327,7 @@
     const track = stream?.getVideoTracks?.()[0];
     if (!track) { log.warn('toggleTorch: no active track'); setStatus('No active camera. Start scanning first.'); return; }
     const caps = track.getCapabilities?.() || {};
-    if (!('torch' in caps)) { log.info('toggleTorch: unsupported'); els.torchBtn.disabled = true; setTorchUI(); setStatus('Torch not supported on this camera.'); return; }
+    if (caps.torch !== true) { log.info('toggleTorch: unsupported'); els.torchBtn.disabled = true; setTorchUI(); setStatus('Torch not supported on this camera.'); return; }
     const desired = !torchOn;
     try {
       await track.applyConstraints({ advanced: [{ torch: desired }] });
@@ -289,7 +351,7 @@
     const vw = videoWidth || 1;
     const vh = videoHeight || 1;
 
-    // Prepare cover mapping from video space -> element space
+    // Prepare contain mapping from video space -> element space
     const scale = Math.min(ow / vw, oh / vh);
     const renderedW = vw * scale;
     const renderedH = vh * scale;
@@ -355,16 +417,22 @@
   }
 
   function captureThumbnail(){
-    const video = els.video;
-    const w = video.videoWidth || 640;
-    const h = video.videoHeight || 480;
-    const scale = Math.min(200 / Math.max(w,h), 1);
-    const cw = Math.round(w*scale), ch = Math.round(h*scale);
-    const c = document.createElement('canvas');
-    c.width = cw; c.height = ch;
-    const ctx = c.getContext('2d');
-    ctx.drawImage(video, 0, 0, cw, ch);
-    return c.toDataURL('image/jpeg', 0.8);
+    try {
+      const video = els.video;
+      const w = video.videoWidth || 640;
+      const h = video.videoHeight || 480;
+      const scale = Math.min(200 / Math.max(w,h), 1);
+      const cw = Math.max(1, Math.round(w*scale)), ch = Math.max(1, Math.round(h*scale));
+      const c = document.createElement('canvas');
+      c.width = cw; c.height = ch;
+      const ctx = c.getContext('2d');
+      if (!ctx) return '';
+      ctx.drawImage(video, 0, 0, cw, ch);
+      return c.toDataURL('image/jpeg', 0.8);
+    } catch (e) {
+      log.warn('thumbnail capture failed', e);
+      return '';
+    }
   }
 
   function playScanEffect(){
@@ -375,7 +443,6 @@
       // restart animation
       el.classList.remove('play');
       // force reflow to restart animation reliably
-      // eslint-disable-next-line no-unused-expressions
       void el.offsetWidth;
       el.classList.add('play');
       const onEnd = () => {
@@ -384,11 +451,11 @@
         el.removeEventListener('animationend', onEnd);
       };
       el.addEventListener('animationend', onEnd);
-    } catch (e) { /* ignore */ }
+    } catch { /* ignore */ }
   }
 
   function handleDetection(text, format, points){
-    if (!text) return;
+    if (typeof text !== 'string') return;
     drawOverlayFromPoints(points);
 
     const now = Date.now();
@@ -405,10 +472,16 @@
       data: text,
       image: captureThumbnail()
     };
-    persistEntry(entry);
+    const persistence = persistEntry(entry);
     lastSaved = { text, format: badge, ts: now };
     renderHistory();
-    setStatus(`Scanned ${badge}: ${truncate(text, 120)}`);
+    if (!persistence.saved && !persistence.duplicate) {
+      setStatus(`Scanned ${badge}, but the history could not be saved.`);
+    } else if (persistence.removedEntries > 0) {
+      setStatus(`Scanned ${badge}. Storage was full, so ${persistence.removedEntries} older entr${persistence.removedEntries === 1 ? 'y was' : 'ies were'} removed.`);
+    } else {
+      setStatus(`Scanned ${badge}: ${truncate(text, 120)}`);
+    }
 
     // Optical and haptic feedback
     playScanEffect();
@@ -426,20 +499,30 @@
     const w = els.video.videoWidth|0;
     const h = els.video.videoHeight|0;
     if (!w || !h) return; // wait until ready
+    const frameTime = performance.now();
+    if (frameTime - lastFrameProcessedAt < SCAN_INTERVAL_MS) return;
+    lastFrameProcessedAt = frameTime;
 
-    if (window.jsQR){
+    if (!window.jsQR) return;
+
+    try {
       // jsQR (QR only)
       const canvas = jsqrCanvas;
       const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D context is unavailable');
       canvas.width = w; canvas.height = h;
       ctx.drawImage(els.video, 0, 0, w, h);
       const imageData = ctx.getImageData(0,0,w,h);
       const qr = window.jsQR(imageData.data, w, h, { inversionAttempts: 'attemptBoth' });
-      if (qr && qr.data){
+      if (qr && typeof qr.data === 'string'){
         const loc = qr.location;
         const pts = loc ? [loc.topLeftCorner, loc.topRightCorner, loc.bottomRightCorner, loc.bottomLeftCorner] : [];
         handleDetection(qr.data, 'qr_code', pts);
       }
+    } catch (e) {
+      log.error('scan frame failed', e);
+      stop();
+      setStatus('Scanning stopped because the camera frame could not be processed.');
     }
   }
 
@@ -462,71 +545,131 @@
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return [];
       const arr = JSON.parse(raw);
-      return Array.isArray(arr) ? arr : [];
+      return Array.isArray(arr) ? arr.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
     } catch { return []; }
   }
 
   function saveHistory(arr){
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(arr)); } catch {}
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(arr));
+      return { saved: true, quotaExceeded: false };
+    } catch (e) {
+      log.warn('failed to save history', e);
+      const quotaExceeded = e?.name === 'QuotaExceededError' || e?.code === 22 || e?.code === 1014;
+      return { saved: false, quotaExceeded };
+    }
   }
 
   function persistEntry(entry){
     const arr = loadHistory();
-    // Prevent duplicates: same data and same format (case-insensitive on format, exact data match after trim)
-    const dataNorm = String(entry.data || '').trim();
+    // Prevent exact duplicates while preserving whitespace in raw QR data.
+    const dataNorm = String(entry.data ?? '');
     const fmtNorm = String(entry.format || '').toUpperCase();
-    const exists = arr.some(x => String(x.data || '').trim() === dataNorm && String(x.format || '').toUpperCase() === fmtNorm);
+    const exists = arr.some(x => String(x.data ?? '') === dataNorm && String(x.format || '').toUpperCase() === fmtNorm);
     if (exists) {
-      return;
+      return { saved: false, duplicate: true, removedEntries: 0 };
     }
     arr.unshift(entry);
     if (arr.length > 200) arr.length = 200;
-    saveHistory(arr);
+    let saveResult = saveHistory(arr);
+    if (saveResult.saved) return { saved: true, duplicate: false, removedEntries: 0 };
+    if (!saveResult.quotaExceeded) return { saved: false, duplicate: false, removedEntries: 0 };
+
+    // Thumbnails take most of the storage. Keep the scan even when its image does not fit.
+    arr[0] = { ...entry, image: '' };
+    saveResult = saveHistory(arr);
+    if (saveResult.saved) return { saved: true, duplicate: false, removedEntries: 0 };
+    if (!saveResult.quotaExceeded) return { saved: false, duplicate: false, removedEntries: 0 };
+
+    let removedEntries = 0;
+    while (arr.length > 1) {
+      arr.pop();
+      removedEntries++;
+      saveResult = saveHistory(arr);
+      if (saveResult.saved) return { saved: true, duplicate: false, removedEntries };
+      if (!saveResult.quotaExceeded) break;
+    }
+    return { saved: false, duplicate: false, removedEntries: 0 };
   }
 
   function deleteEntry(id){
-    const arr = loadHistory().filter(x => x.id !== id);
-    saveHistory(arr);
+    const arr = loadHistory().filter(x => String(x.id || '') !== id);
+    return saveHistory(arr).saved;
   }
 
   function clearAll(){
-    localStorage.removeItem(STORAGE_KEY);
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+      return true;
+    } catch (e) {
+      log.warn('failed to clear history', e);
+      return false;
+    }
+  }
+
+  function createActionButton(action, id, label, classes, title){
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `btn btn-sm ${classes}`;
+    button.dataset.action = action;
+    button.dataset.id = id;
+    button.textContent = label;
+    if (title) button.title = title;
+    return button;
   }
 
   function renderHistory(){
     const arr = loadHistory();
-    const list = $(els.historyList);
-    list.empty();
+    const list = els.historyList;
+    list.replaceChildren();
     if (!arr.length){
       els.noHistory.style.display = '';
       return;
     }
     els.noHistory.style.display = 'none';
     arr.forEach(item => {
-      const date = new Date(item.ts);
-      const row = $(
-        `<div class="d-flex align-items-start">
-           <img class="thumb rounded border me-3" alt="thumb" src="${item.image}">
-           <div class="flex-grow-1">
-             <div class="d-flex align-items-center gap-2">
-               <span class="badge text-bg-secondary badge-format">${item.format}</span>
-               <span class="text-muted small">${date.toLocaleString()}</span>
-             </div>
-             <pre class="code mt-1">${escapeHtml(item.data)}</pre>
-           </div>
-           <div class="ms-3 d-flex flex-column gap-2">
-             <button class="btn btn-sm btn-outline-success" data-action="exportqr" data-id="${item.id}" title="Open at qr.pulse.one">Generate QR</button>
-             <button class="btn btn-sm btn-outline-primary" data-action="share" data-id="${item.id}">Share</button>
-             <button class="btn btn-sm btn-outline-danger" data-action="delete" data-id="${item.id}">Delete</button>
-           </div>
-         </div>`
-      );
-      list.append(row);
-    });
-  }
+      const id = String(item?.id || '');
+      const date = new Date(item?.ts);
+      const row = document.createElement('div');
+      row.className = 'history-entry d-flex align-items-start';
 
-  function escapeHtml(s){
-    return String(s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[ch]));
+      if (typeof item?.image === 'string' && item.image.length <= 1000000 && /^data:image\/(?:jpeg|png|webp);base64,/i.test(item.image)) {
+        const image = document.createElement('img');
+        image.className = 'thumb rounded border me-3';
+        image.alt = 'Scan thumbnail';
+        image.src = item.image;
+        row.appendChild(image);
+      }
+
+      const content = document.createElement('div');
+      content.className = 'flex-grow-1 overflow-hidden';
+      const meta = document.createElement('div');
+      meta.className = 'd-flex align-items-center gap-2';
+      const badge = document.createElement('span');
+      badge.className = 'badge text-bg-secondary badge-format';
+      badge.textContent = String(item?.format || 'UNKNOWN');
+      const timestamp = document.createElement('span');
+      timestamp.className = 'text-muted small';
+      timestamp.textContent = Number.isNaN(date.getTime()) ? 'Unknown time' : date.toLocaleString();
+      meta.append(badge, timestamp);
+
+      const data = document.createElement('pre');
+      data.className = 'code mt-1';
+      data.textContent = String(item?.data ?? '');
+      content.append(meta, data);
+
+      const actions = document.createElement('div');
+      actions.className = 'history-actions ms-3 d-flex flex-column gap-2';
+      actions.append(
+        createActionButton('exportqr', id, 'Generate QR', 'btn-outline-success', 'Open at qr.pulse.one'),
+        createActionButton('share', id, 'Share', 'btn-outline-primary'),
+        createActionButton('delete', id, 'Delete', 'btn-outline-danger')
+      );
+      if (!id) actions.querySelectorAll('button').forEach(button => { button.disabled = true; });
+
+      row.append(content, actions);
+      list.appendChild(row);
+    });
   }
 
   function exportJson(){
@@ -539,7 +682,7 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  async function shareText(text, item){
+  async function shareText(text){
     try {
       if (navigator.share) {
         await navigator.share({ title: 'rawqr scan', text });
@@ -580,6 +723,7 @@
   }
 
   async function onCameraChange(id){
+    if (!id || id === currentDeviceId) return;
     const dev = devices.find(d=>d.deviceId===id);
     log.info('camera selection changed', { deviceId: id, label: dev?.label || '' });
     currentDeviceId = id;
@@ -590,40 +734,45 @@
   }
 
   function flipCamera(){
-    if (!devices.length) { log.warn('flipCamera: no devices'); setStatus('No cameras available to flip.'); return; }
+    if (devices.length < 2) { log.warn('flipCamera: fewer than two devices'); setStatus('No other camera is available.'); return; }
     if (!currentDeviceId) { currentDeviceId = devices[0].deviceId; }
-    const isBack = devices.find(d=>d.deviceId===currentDeviceId && /back|rear/i.test(d.label));
+    const currentIndex = Math.max(0, devices.findIndex(d => d.deviceId === currentDeviceId));
+    const current = devices[currentIndex];
+    const isBack = /back|rear|environment/i.test(current?.label || '');
+    const isFront = /front|user|face/i.test(current?.label || '');
     let target = null;
     if (isBack) {
-      target = devices.find(d=>/front|user/i.test(d.label)) || devices[0];
-    } else {
-      target = devices.find(d=>/back|rear/i.test(d.label)) || devices[0];
+      target = devices.find(d=>/front|user|face/i.test(d.label));
+    } else if (isFront) {
+      target = devices.find(d=>/back|rear|environment/i.test(d.label));
     }
-    if (!target) { log.warn('flipCamera: no target'); return; }
+    target ||= devices[(currentIndex + 1) % devices.length];
     log.info('flipCamera', { from: currentDeviceId, to: target.deviceId, toLabel: target.label });
-    $(els.cameraSelect).val(target.deviceId);
+    els.cameraSelect.value = target.deviceId;
     onCameraChange(target.deviceId);
   }
 
   function bindUI(){
     log.info('bindUI init');
-    populateFormats();
     listCameras();
 
-    $(els.startBtn).on('click', start);
-    $(els.stopBtn).on('click', stop);
-    $(els.torchBtn).on('click', toggleTorch);
-    $(els.flipBtn).on('click', flipCamera);
-    $(els.cameraSelect).on('change', function(){ onCameraChange(this.value); });
-    $(els.clearAllBtn).on('click', function(){
-      if (confirm('Remove all scanned items?')){ clearAll(); renderHistory(); }
+    els.startBtn.addEventListener('click', start);
+    els.stopBtn.addEventListener('click', stop);
+    els.torchBtn.addEventListener('click', toggleTorch);
+    els.flipBtn.addEventListener('click', flipCamera);
+    els.cameraSelect.addEventListener('change', function(){ onCameraChange(this.value); });
+    els.clearAllBtn.addEventListener('click', function(){
+      if (confirm('Remove all scanned items?')){
+        if (clearAll()) renderHistory();
+        else setStatus('The scan history could not be cleared.');
+      }
     });
-    $(els.exportBtn).on('click', exportJson);
+    els.exportBtn.addEventListener('click', exportJson);
 
     // Orientation controls
     if (els.btnLandscape && els.btnPortrait){
-      $(els.btnLandscape).on('click', function(){ orientationLocked = true; setOrientation('landscape'); });
-      $(els.btnPortrait).on('click', function(){ orientationLocked = true; setOrientation('portrait'); });
+      els.btnLandscape.addEventListener('click', function(){ orientationLocked = true; setOrientation('landscape'); });
+      els.btnPortrait.addEventListener('click', function(){ orientationLocked = true; setOrientation('portrait'); });
       // Initialize button states based on current orientation
       setOrientation(orientation);
     }
@@ -635,20 +784,26 @@
     // Prefer landscape if on a mobile device in portrait mode
     autoPreferOrientation();
 
-    $(els.historyList).on('click', 'button[data-action=delete]', function(){
-      const id = this.getAttribute('data-id');
-      deleteEntry(id); renderHistory();
-    });
-    $(els.historyList).on('click', 'button[data-action=share]', async function(){
-      const id = this.getAttribute('data-id');
-      const item = loadHistory().find(x => x.id === id);
-      if (item) { await shareText(item.data, item); }
-      else { setStatus('Item not found for sharing.'); }
-    });
-    $(els.historyList).on('click', 'button[data-action=exportqr]', function(){
-      const id = this.getAttribute('data-id');
-      const item = loadHistory().find(x => x.id === id);
-      if (!item) { setStatus('Item not found for QR export.'); return; }
+    els.historyList.addEventListener('click', async function(event){
+      const target = event.target instanceof Element ? event.target : null;
+      const button = target?.closest('button[data-action]');
+      if (!button || !els.historyList.contains(button)) return;
+      const id = button.dataset.id;
+      const action = button.dataset.action;
+      if (action === 'delete') {
+        if (deleteEntry(id)) renderHistory();
+        else setStatus('The history entry could not be deleted.');
+        return;
+      }
+
+      const item = loadHistory().find(x => String(x.id || '') === id);
+      if (!item) { setStatus('History entry not found.'); return; }
+      if (action === 'share') {
+        await shareText(item.data);
+        return;
+      }
+      if (action !== 'exportqr') return;
+
       try {
         const url = buildPulseUrl(item.data);
         const a = document.createElement('a');
@@ -662,9 +817,11 @@
     });
 
     renderHistory();
+
+    navigator.mediaDevices?.addEventListener?.('devicechange', listCameras);
   }
 
-  $(document).ready(function(){
+  function initialize(){
     try {
       installGlobalErrorHandlers();
       const support = {
@@ -677,5 +834,8 @@
       bindUI();
       setStatus('Idle. Select camera, then press Start.');
     } catch (e) { log.error('init error', e); }
-  });
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initialize, { once: true });
+  else initialize();
 })();
